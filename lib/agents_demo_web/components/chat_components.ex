@@ -1145,8 +1145,7 @@ defmodule AgentsDemoWeb.ChatComponents do
 
   defp todo_status_box(assigns) do
     ~H"""
-    <span class="w-4 h-4 mt-0.5 shrink-0 rounded border-2 border-[var(--color-text-tertiary)] bg-[var(--color-background)]">
-    </span>
+    <span class="w-4 h-4 mt-0.5 shrink-0 rounded border-2 border-[var(--color-text-tertiary)] bg-[var(--color-background)]"></span>
     """
   end
 
@@ -1514,8 +1513,7 @@ defmodule AgentsDemoWeb.ChatComponents do
             <span
               :if={@tool_calls == [] && index == @last_text_index}
               class="ml-1 inline-block w-2 h-4 bg-[var(--color-primary)] animate-pulse"
-            >
-            </span>
+            ></span>
           </div>
         <% end %>
       <% end %>

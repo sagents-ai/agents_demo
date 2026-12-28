@@ -290,6 +290,9 @@ defmodule AgentsDemo.Conversations do
 
     * `:limit` - Maximum number of messages to return (default: all)
     * `:offset` - Number of messages to skip (default: 0)
+
+  To page through a transcript, use `load_display_messages_page/3`; an offset
+  shifts as rows are written.
   """
   def load_display_messages(%Scope{} = scope, conversation_id, opts \\ []) do
     case authorize_conversation(scope, conversation_id) do
@@ -297,7 +300,7 @@ defmodule AgentsDemo.Conversations do
         query =
           DisplayMessage
           |> where([m], m.conversation_id == ^conversation_id)
-          |> order_by([m], asc: m.inserted_at, asc: m.sequence)
+          |> transcript_order(:asc)
 
         query =
           case Keyword.get(opts, :limit) do
@@ -316,6 +319,209 @@ defmodule AgentsDemo.Conversations do
       {:error, :not_found} ->
         []
     end
+  end
+
+  # Transcript order: oldest first with `:asc`, newest first with `:desc`.
+  #
+  # `id` is a random UUID, so it carries no time order. It only decides between
+  # rows equal on `inserted_at` and `sequence`: their order is arbitrary but the
+  # same on every query, which paging relies on.
+  defp transcript_order(query, direction) do
+    order_by(query, [m], [
+      {^direction, m.inserted_at},
+      {^direction, m.sequence},
+      {^direction, m.id}
+    ])
+  end
+
+  @empty_page %{messages: [], more_before?: false, more_after?: false}
+
+  @doc """
+  Loads one page of a conversation's display messages, by keyset.
+
+  A chat UI can show a long conversation a page at a time with this, rather
+  than loading the whole transcript. Pages are cut at a cursor row, not an
+  offset: rows are written while the user is paging, and an offset would shift
+  under them.
+
+  ## Options
+
+  Give at most one cursor. Each is the id of a display message in the
+  conversation:
+
+    * `before: id` - the `:limit` rows just before the cursor
+    * `after: id` - the `:limit` rows just after the cursor
+    * `around: id` - the cursor row, with up to `div(limit, 2)` rows before it
+      and the rest of the limit after it
+    * none - the newest `:limit` rows
+
+  `:limit` is required and must be a positive integer.
+
+  ## Returns
+
+  `%{messages: [...], more_before?: boolean, more_after?: boolean}`, with the
+  messages in transcript order. The flags say whether the conversation holds
+  further rows on either side of the page.
+
+  A cursor that is not a row of this conversation (another conversation's
+  message, a deleted one, or an id that is not a UUID) gives an empty page, as
+  does a conversation outside `scope`.
+  """
+  def load_display_messages_page(%Scope{} = scope, conversation_id, opts) do
+    limit = page_limit!(opts)
+
+    with :ok <- authorize_conversation(scope, conversation_id),
+         {:ok, cursor} <- page_cursor(conversation_id, opts) do
+      load_page(conversation_id, cursor, limit)
+    else
+      _not_found -> @empty_page
+    end
+  end
+
+  defp page_limit!(opts) do
+    case Keyword.fetch(opts, :limit) do
+      {:ok, limit} when is_integer(limit) and limit > 0 ->
+        limit
+
+      other ->
+        raise ArgumentError,
+              "load_display_messages_page/3 needs a positive integer :limit, got: " <>
+                inspect(other)
+    end
+  end
+
+  defp page_cursor(conversation_id, opts) do
+    case Keyword.take(opts, [:before, :after, :around]) do
+      [] ->
+        {:ok, :latest}
+
+      [{direction, id}] ->
+        case display_message_in(conversation_id, id) do
+          nil -> :error
+          row -> {:ok, {direction, row}}
+        end
+
+      cursors ->
+        raise ArgumentError,
+              "load_display_messages_page/3 takes at most one of :before, :after " <>
+                "and :around, got: " <> inspect(cursors)
+    end
+  end
+
+  # The cursor row, found only inside this conversation, so an id from another
+  # one never anchors a page here.
+  defp display_message_in(conversation_id, id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, uuid} ->
+        conversation_id
+        |> page_query()
+        |> where([m], m.id == ^uuid)
+        |> Repo.one()
+
+      :error ->
+        nil
+    end
+  end
+
+  defp load_page(conversation_id, :latest, limit) do
+    {rows, more_before?} = rows_before(conversation_id, nil, limit)
+    %{messages: rows, more_before?: more_before?, more_after?: false}
+  end
+
+  # The cursor row lies after a `before:` page and before an `after:` page, so
+  # the side facing the cursor always has more.
+  defp load_page(conversation_id, {:before, cursor}, limit) do
+    {rows, more_before?} = rows_before(conversation_id, cursor, limit)
+    %{messages: rows, more_before?: more_before?, more_after?: true}
+  end
+
+  defp load_page(conversation_id, {:after, cursor}, limit) do
+    {rows, more_after?} = rows_after(conversation_id, cursor, limit)
+    %{messages: rows, more_before?: true, more_after?: more_after?}
+  end
+
+  defp load_page(conversation_id, {:around, cursor}, limit) do
+    before_limit = div(limit, 2)
+    after_limit = limit - before_limit - 1
+    {before_rows, more_before?} = rows_before(conversation_id, cursor, before_limit)
+    {after_rows, more_after?} = rows_after(conversation_id, cursor, after_limit)
+
+    %{
+      messages: before_rows ++ [cursor | after_rows],
+      more_before?: more_before?,
+      more_after?: more_after?
+    }
+  end
+
+  # The display rows of one conversation. Every page query starts here, so a
+  # filter on which rows a page holds (leaving out a content type, say) goes
+  # here once.
+  defp page_query(conversation_id) do
+    where(DisplayMessage, [m], m.conversation_id == ^conversation_id)
+  end
+
+  # Each fetches one row more than asked for, to answer "is there more?"
+  # without a count.
+  #
+  # A limit of 0 comes only from `around:` with a small limit, asking for no
+  # neighbors on that side. It reports `true`: the page has not looked, and
+  # must not claim the conversation ends at the cursor.
+  defp rows_before(_conversation_id, _cursor, 0), do: {[], true}
+
+  defp rows_before(conversation_id, cursor, limit) do
+    rows =
+      conversation_id
+      |> page_query()
+      |> before_cursor(cursor)
+      |> transcript_order(:desc)
+      |> limit(^(limit + 1))
+      |> Repo.all()
+
+    {rows |> Enum.take(limit) |> Enum.reverse(), length(rows) > limit}
+  end
+
+  defp rows_after(_conversation_id, _cursor, 0), do: {[], true}
+
+  defp rows_after(conversation_id, cursor, limit) do
+    rows =
+      conversation_id
+      |> page_query()
+      |> after_cursor(cursor)
+      |> transcript_order(:asc)
+      |> limit(^(limit + 1))
+      |> Repo.all()
+
+    {Enum.take(rows, limit), length(rows) > limit}
+  end
+
+  # `(inserted_at, sequence, id) < cursor`, spelled out rather than written as
+  # a row-value fragment so Ecto casts each parameter to its column's type.
+  #
+  # The leading `inserted_at <=` repeats part of the `or` below and changes no
+  # result. Postgres takes no index range from an `or`, so without it the
+  # query walks every row newer than the cursor before reaching the page; with
+  # it, the scan starts at the cursor.
+  defp before_cursor(query, nil), do: query
+
+  defp before_cursor(query, %DisplayMessage{inserted_at: at, sequence: seq, id: id}) do
+    where(
+      query,
+      [m],
+      m.inserted_at <= ^at and
+        (m.inserted_at < ^at or
+           (m.inserted_at == ^at and (m.sequence < ^seq or (m.sequence == ^seq and m.id < ^id))))
+    )
+  end
+
+  # `(inserted_at, sequence, id) > cursor`. See `before_cursor/2`.
+  defp after_cursor(query, %DisplayMessage{inserted_at: at, sequence: seq, id: id}) do
+    where(
+      query,
+      [m],
+      m.inserted_at >= ^at and
+        (m.inserted_at > ^at or
+           (m.inserted_at == ^at and (m.sequence > ^seq or (m.sequence == ^seq and m.id > ^id))))
+    )
   end
 
   #
@@ -386,7 +592,7 @@ defmodule AgentsDemo.Conversations do
       :ok ->
         DisplayMessage
         |> where([m], m.conversation_id == ^conversation_id and m.user_request_seq == ^seq)
-        |> order_by([m], desc: m.inserted_at, desc: m.sequence)
+        |> transcript_order(:desc)
         |> Repo.all()
         |> Enum.take_while(
           &(&1.message_type == "assistant" and &1.content_type in ~w(text thinking tool_search))
@@ -412,6 +618,38 @@ defmodule AgentsDemo.Conversations do
 
       {:error, :not_found} ->
         %{}
+    end
+  end
+
+  @doc """
+  Gets the recorded user request `seq` of a conversation, or `nil` when it has
+  not completed yet.
+  """
+  def get_user_request(%Scope{} = scope, conversation_id, seq) when is_integer(seq) do
+    case authorize_conversation(scope, conversation_id) do
+      :ok -> Repo.get_by(UserRequest, conversation_id: conversation_id, seq: seq)
+      {:error, :not_found} -> nil
+    end
+  end
+
+  @doc """
+  Loads the display messages of one user request, in transcript order.
+
+  A chat UI refreshes these when the user request completes, because that is
+  when its final answer's rows are flagged `user_request_final`, and the flags
+  are written in bulk with no event per row.
+  """
+  def load_user_request_display_messages(%Scope{} = scope, conversation_id, seq)
+      when is_integer(seq) do
+    case authorize_conversation(scope, conversation_id) do
+      :ok ->
+        DisplayMessage
+        |> where([m], m.conversation_id == ^conversation_id and m.user_request_seq == ^seq)
+        |> transcript_order(:asc)
+        |> Repo.all()
+
+      {:error, :not_found} ->
+        []
     end
   end
 
@@ -639,20 +877,265 @@ defmodule AgentsDemo.Conversations do
     end
   end
 
-  @doc """
-  Searches message content across all types, within the scope's conversations.
-  """
-  def search_messages(%Scope{} = scope, search_term) do
-    owner_id = get_owner_id(scope)
+  #
+  # Conversation search
+  #
 
+  # The text the search covers. PostgreSQL uses the search index only for this
+  # exact expression, so a change here needs a matching change to the index.
+  # The same is true of the row conditions in `matching_rows/4`.
+  defmacrop search_vector(message) do
+    quote do
+      fragment(
+        "to_tsvector('english'::regconfig, left(?->>'text', 100000))",
+        unquote(message).content
+      )
+    end
+  end
+
+  # How many matching rows, and how many matching titles, are ranked before
+  # they are grouped by conversation.
+  @search_candidates 200
+
+  @doc """
+  Searches the text of the scope's conversations, and their titles.
+
+  Matches user and assistant text. Tool calls, tool results, thinking and
+  narration are not searched. A row is searchable as soon as it is saved, so a
+  conversation whose last user request is still open is found too.
+
+  A conversation matches when it contains **any** word of `query`, in any
+  grammatical form (`upgrade` finds "upgrading"). Conversations with more of
+  the words, and more recent ones, come first. Words in double quotes match as
+  a phrase. `query` can be a whole sentence, or alternatives separated by `|`.
+
+  ## Options
+
+    * `:since` - A `DateTime`. Leaves out conversations whose latest message is
+      older
+    * `:limit` - Maximum number of conversations to return (default: 8)
+    * `:fragments_per_conversation` - Maximum number of excerpts for each
+      conversation (default: 3)
+    * `:exclude_conversation_ids` - Conversations to leave out (default: `[]`)
+
+  ## Returns
+
+  A list of maps, best match first:
+
+      %{
+        conversation_id: id,
+        title: "macOS upgrades",
+        last_message_at: ~U[...],
+        score: 0.06,
+        fragments: [
+          %{
+            display_message_id: id,
+            user_request_seq: 3,
+            role: :user,
+            text: "an excerpt around the matching words",
+            inserted_at: ~U[...],
+            score: 0.06
+          }
+        ]
+      }
+
+  A conversation that matches by its title alone has `fragments: []`.
+
+  `score` only orders the results of one call. Scores from two calls can't be
+  compared, and there is no value that means "a good match".
+  """
+  @spec search_conversations(Scope.t(), String.t(), keyword()) :: [map()]
+  def search_conversations(%Scope{} = scope, query, opts \\ []) when is_binary(query) do
+    case search_terms(query) do
+      "" ->
+        []
+
+      terms ->
+        since = Keyword.get(opts, :since)
+        excluded = Keyword.get(opts, :exclude_conversation_ids, [])
+        limit = Keyword.get(opts, :limit, 8)
+        per_conversation = Keyword.get(opts, :fragments_per_conversation, 3)
+
+        rows = matching_rows(scope, terms, since, excluded)
+        titles = matching_titles(scope, terms, since, excluded)
+
+        rows
+        |> group_matches(titles)
+        |> Enum.take(limit)
+        |> put_fragments(terms, per_conversation)
+    end
+  end
+
+  # Turns free text into a query that matches any of its words.
+  # `websearch_to_tsquery` requires every word unless they are joined by `or`.
+  defp search_terms(query) do
+    ~r/"[^"]+"|[^\s|"]+/u
+    |> Regex.scan(query)
+    |> List.flatten()
+    # A leading "-" means "not" to websearch_to_tsquery.
+    |> Enum.map(&String.trim_leading(&1, "-"))
+    |> Enum.reject(&(&1 == "" or String.downcase(&1) == "or"))
+    |> Enum.join(" or ")
+  end
+
+  # `ts_rank` rather than `ts_rank_cd`: in an any-word query, `ts_rank_cd` adds
+  # up every occurrence, so a row repeating one common word outranks a row with
+  # several of the words.
+  defp matching_rows(scope, terms, since, excluded) do
     from(m in DisplayMessage,
       join: c in Conversation,
       on: m.conversation_id == c.id,
-      where: c.user_id == ^owner_id,
-      where: fragment("?::text ILIKE ?", m.content, ^"%#{search_term}%")
+      as: :conversation,
+      where: m.content_type == "text" and m.message_type in ["user", "assistant"],
+      where: fragment("? @@ websearch_to_tsquery('english', ?)", search_vector(m), ^terms),
+      where: fragment("?->>'utterance' IS DISTINCT FROM 'narration'", m.content)
     )
+    |> scope_conversation_query(scope)
+    |> search_filters(since, excluded)
+    |> select([m, c], %{
+      display_message_id: m.id,
+      conversation_id: c.id,
+      title: c.title,
+      last_message_at: c.last_message_at,
+      user_request_seq: m.user_request_seq,
+      role: m.message_type,
+      inserted_at: m.inserted_at,
+      score:
+        selected_as(
+          fragment("ts_rank(?, websearch_to_tsquery('english', ?))", search_vector(m), ^terms),
+          :score
+        )
+    })
+    |> order_by([row], desc: selected_as(:score), desc: row.inserted_at)
+    |> limit(@search_candidates)
     |> Repo.all()
   end
+
+  defp matching_titles(scope, terms, since, excluded) do
+    from(c in Conversation, as: :conversation)
+    |> scope_query(scope)
+    |> search_filters(since, excluded)
+    |> where(
+      [c],
+      fragment(
+        "to_tsvector('english'::regconfig, ?) @@ websearch_to_tsquery('english', ?)",
+        c.title,
+        ^terms
+      )
+    )
+    |> select([c], %{
+      conversation_id: c.id,
+      title: c.title,
+      last_message_at: c.last_message_at,
+      score:
+        selected_as(
+          fragment(
+            "ts_rank(to_tsvector('english'::regconfig, ?), websearch_to_tsquery('english', ?))",
+            c.title,
+            ^terms
+          ),
+          :score
+        )
+    })
+    |> order_by([c], desc: selected_as(:score), desc: c.last_message_at)
+    |> limit(@search_candidates)
+    |> Repo.all()
+  end
+
+  defp search_filters(query, since, excluded) do
+    query =
+      if since,
+        do: where(query, [conversation: c], c.last_message_at >= ^since),
+        else: query
+
+    if excluded == [],
+      do: query,
+      else: where(query, [conversation: c], c.id not in ^excluded)
+  end
+
+  # One entry for each conversation, best first, with its rows best first.
+  defp group_matches(rows, titles) do
+    now = DateTime.utc_now()
+    rows_by_id = Enum.group_by(rows, & &1.conversation_id)
+    titles_by_id = Enum.group_by(titles, & &1.conversation_id)
+
+    (rows ++ titles)
+    |> Enum.uniq_by(& &1.conversation_id)
+    |> Enum.map(fn %{conversation_id: id} = match ->
+      matched_rows = Map.get(rows_by_id, id, [])
+      scores = Enum.map(matched_rows ++ Map.get(titles_by_id, id, []), & &1.score)
+
+      %{
+        conversation_id: id,
+        title: match.title,
+        last_message_at: match.last_message_at,
+        score: conversation_score(scores, match.last_message_at, now),
+        fragments: matched_rows
+      }
+    end)
+    |> Enum.sort_by(& &1.score, :desc)
+  end
+
+  # The best match counts in full. Each further match adds 5%, up to 25%, so a
+  # long conversation does not win by length. A conversation counts half as
+  # much after a week, a third after two.
+  defp conversation_score(scores, last_message_at, now) do
+    bonus = min(0.05 * (length(scores) - 1), 0.25)
+    age_days = max(DateTime.diff(now, last_message_at, :second), 0) / 86_400
+
+    Enum.max(scores) * (1 + bonus) / (1 + age_days / 7)
+  end
+
+  # Excerpts are cut only for the rows being returned: `ts_headline` parses the
+  # whole text again, which is too slow to do for every match.
+  defp put_fragments(conversations, terms, per_conversation) do
+    conversations =
+      Enum.map(conversations, fn conversation ->
+        Map.update!(conversation, :fragments, &Enum.take(&1, per_conversation))
+      end)
+
+    excerpts =
+      conversations
+      |> Enum.flat_map(& &1.fragments)
+      |> Enum.map(& &1.display_message_id)
+      |> load_excerpts(terms)
+
+    Enum.map(conversations, fn conversation ->
+      Map.update!(conversation, :fragments, fn rows ->
+        # A row deleted since it matched has no excerpt.
+        for %{display_message_id: id} = row <- rows, is_map_key(excerpts, id) do
+          %{
+            display_message_id: id,
+            user_request_seq: row.user_request_seq,
+            role: search_role(row.role),
+            text: excerpts[id],
+            inserted_at: row.inserted_at,
+            score: row.score
+          }
+        end
+      end)
+    end)
+  end
+
+  defp load_excerpts([], _terms), do: %{}
+
+  defp load_excerpts(ids, terms) do
+    from(m in DisplayMessage,
+      where: m.id in ^ids,
+      select:
+        {m.id,
+         fragment(
+           "ts_headline('english', left(?->>'text', 100000), websearch_to_tsquery('english', ?), 'StartSel=\"\", StopSel=\"\", MaxFragments=2')",
+           m.content,
+           ^terms
+         )}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  defp search_role("user"), do: :user
+  defp search_role("assistant"), do: :assistant
 
   #
   # Private Helpers

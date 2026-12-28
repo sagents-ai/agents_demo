@@ -324,30 +324,127 @@ defmodule AgentsDemoWeb.AgentLiveHelpersTest do
       assert result.assigns.has_messages == true
     end
 
-    test "reloads from DB when conversation_id and scope exist" do
+    test "rebuilds only the saved row's user request group" do
       scope = %AgentsDemo.Accounts.Scope{user: %{id: 1}}
       socket = new_socket(%{conversation_id: 123, current_scope: scope}, [:messages])
 
       Conversations
-      |> expect(:load_display_messages, fn ^scope, conv_id ->
-        assert conv_id == 123
-        []
+      |> reject(:load_display_messages, 2)
+      |> expect(:load_user_request_display_messages, fn ^scope, 123, 3 ->
+        [group_row(1, 3, "user"), group_row(2, 3, "assistant")]
       end)
+      |> expect(:get_user_request, fn ^scope, 123, 3 -> nil end)
+
+      result = AgentLiveHelpers.handle_display_message_saved(socket, group_row(2, 3, "assistant"))
+
+      assert result.assigns.has_messages == true
+      refute result.assigns.streams.messages.reset?
+      assert inserted_dom_ids(result) == ["messages-user-request-3"]
+    end
+
+    test "a row with no user request reloads the transcript" do
+      # An ungrouped row's group id is its position in the whole transcript.
+      scope = %AgentsDemo.Accounts.Scope{user: %{id: 1}}
+      socket = new_socket(%{conversation_id: 123, current_scope: scope}, [:messages])
+
+      Conversations
+      |> expect(:load_display_messages, fn ^scope, 123 -> [] end)
+      |> reject(:load_user_request_display_messages, 3)
 
       result = AgentLiveHelpers.handle_display_message_saved(socket, %{id: 1})
       assert result.assigns.has_messages == true
     end
 
-    test "without a conversation there is nothing to reload" do
+    test "without a conversation there is nothing to read" do
       socket = new_socket(%{}, [:messages])
 
-      Conversations |> reject(:load_display_messages, 2)
+      Conversations
+      |> reject(:load_display_messages, 2)
+      |> reject(:load_user_request_display_messages, 3)
 
-      result = AgentLiveHelpers.handle_display_message_saved(socket, %{id: 1, content: "Test"})
+      result = AgentLiveHelpers.handle_display_message_saved(socket, group_row(1, 3, "user"))
 
       assert result.assigns.has_messages == true
     end
   end
+
+  describe "handle_user_request_completed/2" do
+    test "rebuilds the finished group with its recorded user request" do
+      scope = %AgentsDemo.Accounts.Scope{user: %{id: 1}}
+      socket = new_socket(%{conversation_id: 123, current_scope: scope}, [:messages])
+      user_request = %{seq: 3, status: "completed"}
+
+      Conversations
+      |> reject(:load_display_messages, 2)
+      |> expect(:load_user_request_display_messages, fn ^scope, 123, 3 ->
+        [group_row(1, 3, "user"), group_row(2, 3, "assistant", final: true)]
+      end)
+      |> expect(:get_user_request, fn ^scope, 123, 3 -> user_request end)
+
+      result = AgentLiveHelpers.handle_user_request_completed(socket, %{seq: 3})
+
+      assert [{"messages-user-request-3", group}] = inserted_groups(result)
+      assert group.user_request == user_request
+      assert [%{id: 2}] = group.closing_rows
+    end
+  end
+
+  describe "handle_presence_diff/2" do
+    test "reloads the transcript when this conversation's agent comes back" do
+      scope = %AgentsDemo.Accounts.Scope{user: %{id: 1}}
+
+      socket =
+        new_socket(
+          %{conversation_id: 123, current_scope: scope, agent_id: "conversation-123"},
+          [:messages]
+        )
+
+      stub(Sagents.Subscriber, :handle_presence_diff, fn subs, _topic, _payload, _opts ->
+        {subs, [{:agent, "conversation-123"}]}
+      end)
+
+      Conversations |> expect(:load_display_messages, fn ^scope, 123 -> [] end)
+
+      result = AgentLiveHelpers.handle_presence_diff(socket, %{joins: %{}, leaves: %{}})
+      assert result.assigns.streams.messages.reset?
+    end
+
+    test "leaves the transcript alone when another agent comes back" do
+      scope = %AgentsDemo.Accounts.Scope{user: %{id: 1}}
+
+      socket =
+        new_socket(
+          %{conversation_id: 123, current_scope: scope, agent_id: "conversation-123"},
+          [:messages]
+        )
+
+      stub(Sagents.Subscriber, :handle_presence_diff, fn subs, _topic, _payload, _opts ->
+        {subs, [{:agent, "conversation-999"}]}
+      end)
+
+      Conversations |> reject(:load_display_messages, 2)
+
+      AgentLiveHelpers.handle_presence_diff(socket, %{joins: %{}, leaves: %{}})
+    end
+  end
+
+  defp group_row(id, seq, message_type, opts \\ []) do
+    %{
+      id: id,
+      user_request_seq: seq,
+      message_type: message_type,
+      user_request_final: Keyword.get(opts, :final, false),
+      inserted_at: ~U[2026-01-01 00:00:00.000000Z]
+    }
+  end
+
+  defp inserted_groups(socket) do
+    Enum.map(socket.assigns.streams.messages.inserts, fn insert ->
+      {elem(insert, 0), elem(insert, 2)}
+    end)
+  end
+
+  defp inserted_dom_ids(socket), do: socket |> inserted_groups() |> Enum.map(&elem(&1, 0))
 
   # ============================================================================
   # TOOL EXECUTION HANDLER TESTS
@@ -505,15 +602,21 @@ defmodule AgentsDemoWeb.AgentLiveHelpersTest do
   end
 
   describe "handle_display_message_updated/2" do
-    test "reloads the groups, since the row lives inside one" do
+    test "rebuilds the group the row lives inside" do
       scope = %AgentsDemo.Accounts.Scope{user: %{id: 1}}
       socket = new_socket(%{conversation_id: 123, current_scope: scope}, [:messages])
 
       Conversations
-      |> expect(:load_display_messages, fn ^scope, 123 -> [] end)
+      |> reject(:load_display_messages, 2)
+      |> expect(:load_user_request_display_messages, fn ^scope, 123, 3 ->
+        [group_row(1, 3, "user"), group_row(2, 3, "assistant")]
+      end)
+      |> expect(:get_user_request, fn ^scope, 123, 3 -> nil end)
 
-      result = AgentLiveHelpers.handle_display_message_updated(socket, %{id: 1})
-      assert result != nil
+      result =
+        AgentLiveHelpers.handle_display_message_updated(socket, group_row(2, 3, "assistant"))
+
+      assert inserted_dom_ids(result) == ["messages-user-request-3"]
     end
   end
 

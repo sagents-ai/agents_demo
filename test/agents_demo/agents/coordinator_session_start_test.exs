@@ -64,4 +64,33 @@ defmodule AgentsDemo.Agents.CoordinatorSessionStartTest do
     assert {:ok, agent} = Sagents.AgentServer.get_agent(agent_id)
     assert agent.base_system_prompt == "built with the test's stub"
   end
+
+  test "a stopped conversation can start an agent again at once",
+       %{scope: scope, conversation: conversation} do
+    assert {:ok, %{pid: first}} =
+             Coordinator.start_conversation_session(conversation.id, scope: scope)
+
+    assert {:ok, :stopped} = Coordinator.stop_conversation_session(conversation.id)
+    assert {:ok, false} = Coordinator.fetch_session_running(conversation.id)
+
+    assert {:ok, %{agent_id: agent_id, pid: second}} =
+             Coordinator.start_conversation_session(conversation.id, scope: scope)
+
+    assert second != first
+    assert :idle == Sagents.AgentServer.get_status(agent_id)
+  end
+
+  test "an ended conversation can start an agent again at once",
+       %{scope: scope, conversation: conversation} do
+    assert {:ok, %{pid: first}} =
+             Coordinator.start_conversation_session(conversation.id, scope: scope)
+
+    assert :ok = Coordinator.end_conversation_session(conversation.id)
+
+    assert {:ok, %{agent_id: agent_id, pid: second}} =
+             Coordinator.start_conversation_session(conversation.id, scope: scope)
+
+    assert second != first
+    assert :idle == Sagents.AgentServer.get_status(agent_id)
+  end
 end

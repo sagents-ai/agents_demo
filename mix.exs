@@ -40,10 +40,10 @@ defmodule AgentsDemo.MixProject do
   # Type `mix help deps` for examples and options.
   defp deps do
     [
-      {:bcrypt_elixir, "~> 3.0"},
-      {:langchain, "~> 0.15.9"},
+      {:bcrypt_elixir, "~> 4.0"},
+      {:langchain, "~> 0.18.0"},
       # {:langchain, path: "../my_langchain", override: true},
-      {:sagents, "~> 0.21.7"},
+      {:sagents, "~> 0.24.0"},
       # {:sagents, path: "../sagents", override: true},
       # {:sagents_live_debugger, path: "../sagents_live_debugger"},
       {:sagents_live_debugger, "~> 0.6.6"},
@@ -54,10 +54,10 @@ defmodule AgentsDemo.MixProject do
       {:postgrex, ">= 0.0.0"},
       {:phoenix_html, "~> 4.1"},
       {:phoenix_live_reload, "~> 1.2", only: :dev},
-      {:phoenix_live_view, "~> 1.1.0"},
+      {:phoenix_live_view, "~> 1.2.0"},
       {:lazy_html, ">= 0.1.0", only: :test},
-      {:mimic, "~> 1.8", only: :test},
-      {:phoenix_live_dashboard, "~> 0.8.3"},
+      {:mimic, "~> 2.5", only: :test},
+      {:phoenix_live_dashboard, "~> 0.9.1"},
       {:esbuild, "~> 0.10", runtime: Mix.env() == :dev},
       {:tailwind, "~> 0.3", runtime: Mix.env() == :dev},
       {:heroicons,
@@ -73,10 +73,11 @@ defmodule AgentsDemo.MixProject do
       {:telemetry_poller, "~> 1.0"},
       {:gettext, "~> 1.0"},
       {:jason, "~> 1.2"},
-      {:dns_cluster, "~> 0.2.0"},
+      {:dns_cluster, "~> 0.3.1"},
       {:horde, "~> 0.10.0"},
       {:bandit, "~> 1.5"},
-      {:mdex, "~> 0.14"},
+      {:mdex, "~> 0.16"},
+      {:mdex_native, "~> 0.5"},
       {:lumis, "~> 0.10.4"},
       # Lumis highlights only the languages whose parsers are installed, and a
       # fence in any other language renders as plain text. Model replies can
@@ -91,7 +92,7 @@ defmodule AgentsDemo.MixProject do
       {:lumis_wasm_diff, "~> 0.26.4"},
       {:lumis_wasm_markdown, "~> 0.26.3"},
       {:tidewave, "~> 0.5", only: :dev},
-      {:dotenvy, "~> 1.1.0"},
+      {:dotenvy, "~> 1.2"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false}
     ]
   end

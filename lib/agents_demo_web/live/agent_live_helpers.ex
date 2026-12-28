@@ -23,8 +23,14 @@ defmodule AgentsDemoWeb.AgentLiveHelpers do
 
     2. In `handle_info/2`, route agent events, `{:DOWN, ref, :process, _, _}`
        and `%Phoenix.Socket.Broadcast{event: "presence_diff"}` here. Events
-       carry the agent id, so a socket that later shows more than one
-       conversation routes on it rather than reworking every clause:
+       carry the agent id. The first clause drops those of an agent the socket
+       no longer shows, because a few can already be in the mailbox when it
+       unsubscribes. Keep it above every other `{:agent, _, _}` clause:
+
+           def handle_info({:agent, agent_id, _event}, %{assigns: %{agent_id: current}} = socket)
+               when agent_id != current do
+             {:noreply, socket}
+           end
 
            def handle_info({:agent, _agent_id, {:status_changed, :running, nil}}, socket) do
              {:noreply, AgentLiveHelpers.handle_status_running(socket)}
@@ -51,7 +57,7 @@ defmodule AgentsDemoWeb.AgentLiveHelpers do
   - `Sagents.Subscriber` - Subscription bookkeeping
   """
 
-  import Phoenix.LiveView, only: [stream: 4, put_flash: 3, connected?: 1]
+  import Phoenix.LiveView, only: [stream: 4, stream_insert: 3, put_flash: 3, connected?: 1]
   import Phoenix.Component, only: [assign: 2, assign: 3]
 
   alias AgentsDemo.Conversations
@@ -382,10 +388,24 @@ defmodule AgentsDemoWeb.AgentLiveHelpers do
 
   @doc """
   Route a Phoenix presence diff payload to
-  `AgentSubscriberSession.handle_presence_diff/2`.
+  `AgentSubscriberSession.handle_presence_diff_reporting/2`.
+
+  When the diff revives the subscription to this conversation's agent, the
+  transcript is reloaded once: rows the agent saved while the subscription was
+  down were never delivered.
   """
-  def handle_presence_diff(socket, payload),
-    do: assign(socket, AgentSubscriberSession.handle_presence_diff(socket.assigns, payload))
+  def handle_presence_diff(socket, payload) do
+    {changes, revived_agent_ids} =
+      AgentSubscriberSession.handle_presence_diff_reporting(socket.assigns, payload)
+
+    socket = assign(socket, changes)
+
+    if socket.assigns[:agent_id] in revived_agent_ids do
+      reload_messages_from_db(socket)
+    else
+      socket
+    end
+  end
 
   # ===========================================================================
   # Status handlers
@@ -427,20 +447,34 @@ defmodule AgentsDemoWeb.AgentLiveHelpers do
     do: assign(socket, AgentSubscriberSession.handle_llm_message_complete())
 
   @doc """
-  Display message saved: reload from DB and stream-reset. The stream holds
-  user request groups, and a row belongs inside its group, so the groups are
-  rebuilt rather than the row inserted.
+  Display message saved: rebuild the row's user request group.
+
+  The stream holds user request groups, and a row belongs inside its group, so
+  the group is rebuilt from its rows and inserted: in place when it is on
+  screen, at the end when the row opens a new user request. Only that user
+  request's rows are read, so a save costs the same however long the
+  conversation is.
   """
-  def handle_display_message_saved(socket, _display_msg) do
+  def handle_display_message_saved(socket, display_msg) do
     socket
     |> assign(:streaming_delta, nil)
-    |> reload_messages_from_db()
+    |> refresh_row_group(display_msg)
     |> assign(:has_messages, true)
   end
 
   @doc """
   Reload display messages from the database, group them by user request, and
   stream-reset.
+
+  Saves, updates and completions rebuild one group at a time, so call this
+  when the groups on screen can no longer be brought up to date that way:
+  after a row with no user request number (its group's id comes from its
+  position in the whole transcript), when a subscription revives, or when the
+  way rows render changes.
+
+  Sets `:has_messages` from what it loaded. A reload can be the first thing to
+  put rows on screen: a conversation opened empty whose agent saved rows while
+  the subscription was down.
   """
   def reload_messages_from_db(socket) do
     if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
@@ -453,7 +487,9 @@ defmodule AgentsDemoWeb.AgentLiveHelpers do
           Conversations.user_requests_by_seq(scope, conversation_id)
         )
 
-      stream(socket, :messages, groups, reset: true)
+      socket
+      |> stream(:messages, groups, reset: true)
+      |> assign(:has_messages, groups != [])
     else
       socket
     end
@@ -516,17 +552,47 @@ defmodule AgentsDemoWeb.AgentLiveHelpers do
   end
 
   @doc """
-  Display message updated: reload, since the row lives inside its
-  user request's group.
+  Display message updated: rebuild the row's user request group, since the
+  row lives inside it.
   """
-  def handle_display_message_updated(socket, _updated_msg),
-    do: reload_messages_from_db(socket)
+  def handle_display_message_updated(socket, updated_msg),
+    do: refresh_row_group(socket, updated_msg)
 
   @doc """
-  User request completed: reload so the finished user request folds its work
-  away behind its final answer.
+  User request completed: rebuild its group, so the finished user request
+  folds its work away behind its final answer. Completion is when the final
+  answer's rows are flagged, and when the group gains its recorded user
+  request.
   """
-  def handle_user_request_completed(socket, _report), do: reload_messages_from_db(socket)
+  def handle_user_request_completed(socket, %{seq: seq}) when is_integer(seq),
+    do: refresh_group(socket, seq)
+
+  def handle_user_request_completed(socket, _report), do: socket
+
+  defp refresh_row_group(socket, %{user_request_seq: seq}) when is_integer(seq),
+    do: refresh_group(socket, seq)
+
+  defp refresh_row_group(socket, _row), do: reload_messages_from_db(socket)
+
+  defp refresh_group(socket, seq) do
+    if socket.assigns[:conversation_id] && socket.assigns[:current_scope] do
+      scope = socket.assigns.current_scope
+      conversation_id = socket.assigns.conversation_id
+
+      user_requests =
+        case Conversations.get_user_request(scope, conversation_id, seq) do
+          nil -> %{}
+          user_request -> %{seq => user_request}
+        end
+
+      scope
+      |> Conversations.load_user_request_display_messages(conversation_id, seq)
+      |> UserRequestGroups.build(user_requests)
+      |> Enum.reduce(socket, &stream_insert(&2, :messages, &1))
+    else
+      socket
+    end
+  end
 
   # ===========================================================================
   # Lifecycle handlers

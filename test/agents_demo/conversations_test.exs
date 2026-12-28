@@ -766,51 +766,6 @@ defmodule AgentsDemo.ConversationsTest do
     end
   end
 
-  describe "search_messages/2" do
-    test "finds messages containing search term" do
-      scope = user_scope_fixture()
-      conversation = conversation_fixture(%{scope: scope})
-
-      text_message_fixture(scope, conversation.id, %{text: "Hello world"})
-      text_message_fixture(scope, conversation.id, %{text: "Testing search functionality"})
-      text_message_fixture(scope, conversation.id, %{text: "Another message"})
-
-      results = Conversations.search_messages(scope, "search")
-
-      assert length(results) == 1
-      assert Enum.at(results, 0).content["text"] == "Testing search functionality"
-    end
-
-    test "is case insensitive" do
-      scope = user_scope_fixture()
-      conversation = conversation_fixture(%{scope: scope})
-
-      text_message_fixture(scope, conversation.id, %{text: "Testing SEARCH"})
-
-      results = Conversations.search_messages(scope, "search")
-      assert length(results) == 1
-    end
-
-    test "only searches within user's scope" do
-      scope1 = user_scope_fixture()
-      scope2 = user_scope_fixture()
-
-      conv1 = conversation_fixture(%{scope: scope1})
-      conv2 = conversation_fixture(%{scope: scope2})
-
-      text_message_fixture(scope1, conv1.id, %{text: "findme in user1"})
-      text_message_fixture(scope2, conv2.id, %{text: "findme in user2"})
-
-      results1 = Conversations.search_messages(scope1, "findme")
-      assert length(results1) == 1
-      assert Enum.at(results1, 0).conversation_id == conv1.id
-
-      results2 = Conversations.search_messages(scope2, "findme")
-      assert length(results2) == 1
-      assert Enum.at(results2, 0).conversation_id == conv2.id
-    end
-  end
-
   describe "sequence ordering in multi-part messages" do
     test "correctly orders thinking + text + image with same timestamp" do
       scope = user_scope_fixture()

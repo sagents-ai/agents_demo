@@ -318,33 +318,43 @@ defmodule AgentsDemoWeb.ChatLive do
     # Get conversation for logging and flash message
     conversation = Conversations.get_conversation!(scope, conversation_id)
 
-    case Conversations.delete_conversation(scope, conversation_id) do
-      {:ok, _deleted} ->
-        Logger.info("Deleted conversation #{conversation_id}")
+    # The agent stops first. One left running would carry on calling the model
+    # and saving messages for a conversation that no longer exists.
+    with {:stop_agent, :ok} <-
+           {:stop_agent, Coordinator.end_conversation_session(conversation_id)},
+         {:ok, _deleted} <- Conversations.delete_conversation(scope, conversation_id) do
+      Logger.info("Deleted conversation #{conversation_id}")
 
-        socket =
+      socket =
+        socket
+        # Remove from stream
+        |> stream_delete(:conversation_list, conversation)
+        # Update counts
+        |> assign(:conversations_loaded, socket.assigns.conversations_loaded - 1)
+        |> assign(:has_conversations, socket.assigns.conversations_loaded > 0)
+
+      # If this was the active conversation, reset to new conversation state
+      socket =
+        if is_current do
           socket
-          # Remove from stream
-          |> stream_delete(:conversation_list, conversation)
-          # Update counts
-          |> assign(:conversations_loaded, socket.assigns.conversations_loaded - 1)
-          |> assign(:has_conversations, socket.assigns.conversations_loaded > 0)
+          |> reset_conversation_state()
+          |> put_flash(:info, "Current conversation deleted. Starting new conversation.")
+        else
+          put_flash(
+            socket,
+            :info,
+            "Conversation \"#{conversation.title}\" deleted successfully"
+          )
+        end
 
-        # If this was the active conversation, reset to new conversation state
-        socket =
-          if is_current do
-            socket
-            |> reset_conversation_state()
-            |> put_flash(:info, "Current conversation deleted. Starting new conversation.")
-          else
-            put_flash(
-              socket,
-              :info,
-              "Conversation \"#{conversation.title}\" deleted successfully"
-            )
-          end
-
-        {:noreply, socket}
+      {:noreply, socket}
+    else
+      {:stop_agent, {:error, reason}} ->
+        {:noreply,
+         AgentLiveHelpers.flash_session_error(socket, reason,
+           log_label: "failed to stop agent before deleting its conversation",
+           user_message: "The conversation could not be deleted. Please try again."
+         )}
 
       {:error, reason} ->
         Logger.error("Failed to delete conversation: #{inspect(reason)}")
@@ -450,6 +460,15 @@ defmodule AgentsDemoWeb.ChatLive do
            user_message: "The agent could not be activated. Please try again."
          )}
     end
+  end
+
+  # An event of an agent this page no longer shows. A few can already be in the
+  # mailbox when the page unsubscribes. Clauses match in order, so this one stays
+  # above every other `{:agent, _, _}` clause.
+  @impl true
+  def handle_info({:agent, agent_id, _event}, %{assigns: %{agent_id: current}} = socket)
+      when agent_id != current do
+    {:noreply, socket}
   end
 
   @impl true
