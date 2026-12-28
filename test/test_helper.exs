@@ -12,6 +12,11 @@ Mimic.copy(Sagents)
 # Session start tests stub the factory in the test process only.
 Mimic.copy(AgentsDemo.Agents.Factory)
 
+# A node that is shutting down cannot list or stop agents, which the suite cannot
+# cause without stopping every other test's agents.
+Mimic.copy(Sagents.AgentServer)
+Mimic.copy(Sagents.AgentsDynamicSupervisor)
+
 ExUnit.start(exclude: [:web_tool, :live_call], capture_log: true)
 # ExUnit.start(exclude: [:web_tool], capture_log: false)
 

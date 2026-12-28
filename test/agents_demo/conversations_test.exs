@@ -291,6 +291,22 @@ defmodule AgentsDemo.ConversationsTest do
     end
   end
 
+  describe "filter_conversation_ids/2" do
+    test "returns only the ids that belong to the scope" do
+      scope = user_scope_fixture()
+      mine = conversation_fixture(%{scope: scope})
+      _not_asked_for = conversation_fixture(%{scope: scope})
+      others = conversation_fixture()
+
+      ids = [mine.id, others.id, Ecto.UUID.generate()]
+      assert Conversations.filter_conversation_ids(scope, ids) == [mine.id]
+    end
+
+    test "returns an empty list for no ids" do
+      assert Conversations.filter_conversation_ids(user_scope_fixture(), []) == []
+    end
+  end
+
   describe "delete_conversation/1" do
     test "deletes the conversation" do
       scope = user_scope_fixture()
